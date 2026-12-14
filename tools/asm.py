@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assembler for the minimal SIMT GPU ISA.
+"""Assembler for the SimtLite SIMT ISA.
 
 Instruction word layout, MSB to LSB:
     op[31:28] rd[27:24] rs1[23:20] rs2[19:16] imm[15:0]

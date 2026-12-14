@@ -1,10 +1,22 @@
 # SimtLite
 
+From-scratch minimal SIMT core in SystemVerilog (Verilator).
+
 用 SystemVerilog 从零实现的极简 SIMT 核心。默认只有一个 warp、4 个 lane 和一个共享的 PC。每个 lane 都有自己的 16 个 32 位寄存器和整数 ALU，同一条指令同时发给整个 warp。目前支持活跃掩码（active mask）、一层 if/else 分支分歧与汇合，以及共享 PC 上的 JMP 和空路径跳过。
+
+架构演进路线见 [EVOLUTION.md](EVOLUTION.md)。
+
+**当前能力**
+
+- 单 warp、共享 PC；`LANES` 可配（默认 4，也支持 1、3 等）
+- 每 lane 私有 16×32-bit 寄存器堆 + 整数 ALU
+- 静态活跃掩码；一层 `IFNZ` / `ELSE` / `JOIN`（含空路径跳过）与 `JMP`
+- 共享数据端口上的串行访存握手（`valid`/`ready`）
+- 自带汇编器 `tools/asm.py`（标签、相对分支偏移）
 
 ## 运行仿真
 
-需要 Verilator、GNU Make 和支持 C++20 的编译器。本项目用 Verilator 5.020 在 Linux 上验证。Makefile 默认使用 `/usr/bin/verilator`，因此不受 PATH 或 conda 环境影响；也可以用 `make VERILATOR=<path>` 指定其他版本。打开波形需要 GTKWave 或其他支持 FST 的查看器。
+需要 Verilator、GNU Make 和支持 C++20 的编译器。SimtLite 用 Verilator 5.020 在 Linux 上验证。Makefile 默认使用 `/usr/bin/verilator`，因此不受 PATH 或 conda 环境影响；也可以用 `make VERILATOR=<path>` 指定其他版本。打开波形需要 GTKWave 或其他支持 FST 的查看器。
 
 ```sh
 make sim                       # 编译、运行并检查输出
@@ -65,6 +77,16 @@ join_point:
 ```
 
 当前 testbench 仍内嵌手工编码的指令字，汇编器还没有接入 `make sim`。`programs/diverge.asm` 按 `LANES=4` 编写（结果区基址为 4），换 lane 数时需要修改 `ST` 的偏移。
+
+## 目录
+
+| 路径 | 内容 |
+|------|------|
+| `rtl/` | ISA 包、lane ALU/寄存器堆、`gpu_core` |
+| `sim/` | Verilator testbench（ROM/RAM、自检） |
+| `programs/` | 示例汇编（`diverge.asm`、`jmp.asm`） |
+| `tools/` | 汇编器与测试 |
+| `EVOLUTION.md` | 从 V1 到多 warp 的演进笔记 |
 
 ## 模块
 
@@ -141,4 +163,4 @@ HALT
 - PC 仍是 warp 级共享，`JMP` 和空路径跳过只改变整个 warp 的统一控制流；非空的分支两侧仍按顺序串行执行。之后可以让不同 lane 的 PC 分叉，并在汇合点重新对齐。
 - 只有一个 warp。之后可以给每个 warp 独立的 PC、掩码和寄存器上下文，验证一个 warp 等待内存时，另一个 warp 能执行。
 
-本项目使用 Verilator 仿真 RTL。做架构实验时，可以把同一个算法分别写成 CUDA kernel 和这里的自定义指令，在 GPGPU-Sim 和 Verilator 中各跑一遍并核对输出。要比较周期数，还需要让两边的硬件参数和访存模型对应起来。 [GPGPU-Sim 项目文档](https://github.com/gpgpu-sim/gpgpu-sim_distribution)
+SimtLite 使用 Verilator 仿真 RTL。做架构实验时，可以把同一个算法分别写成 CUDA kernel 和这里的自定义指令，在 GPGPU-Sim 和 Verilator 中各跑一遍并核对输出。要比较周期数，还需要让两边的硬件参数和访存模型对应起来。详见 [EVOLUTION.md](EVOLUTION.md) 与 [GPGPU-Sim](https://github.com/gpgpu-sim/gpgpu-sim_distribution)。

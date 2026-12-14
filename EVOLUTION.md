@@ -4,10 +4,10 @@
 
 ## 最终目标
 
-从小模块开始，用 SystemVerilog 写出一个能在本地运行计算 kernel 的 GPGPU，并让 **GPGPU-Sim 能模拟我们实现的这套 GPU 架构**。
+从小模块开始，用 SystemVerilog 写出 SimtLite——能在本地运行计算 kernel 的 GPGPU，并让 **GPGPU-Sim 能模拟这套 GPU 架构**。
 
 - 用 Verilator 运行 RTL，验证指令执行、寄存器写回和访存握手。
-- 在 GPGPU-Sim 中扩展对应的功能和时序模型，接入本项目的指令和程序输入，并建模 warp 调度与访存时序。现有 GPGPU-Sim 提供面向 CUDA/OpenCL 工作负载的周期级软件模型，这一步需要为本项目适配程序输入和架构模型。 [GPGPU-Sim 项目文档](https://github.com/gpgpu-sim/gpgpu-sim_distribution)
+- 在 GPGPU-Sim 中扩展对应的功能和时序模型，接入 SimtLite 的指令和程序输入，并建模 warp 调度与访存时序。现有 GPGPU-Sim 提供面向 CUDA/OpenCL 工作负载的周期级软件模型，这一步需要为 SimtLite 适配程序输入和架构模型。 [GPGPU-Sim 项目文档](https://github.com/gpgpu-sim/gpgpu-sim_distribution)
 - 用同一份程序和输入数据在两边跑向量加法、warp 内分支和多 warp 访存用例，核对输出。对齐 warp 数、lane 数和内存延迟等配置后，再比较执行周期、访存次数和等待周期。
 
 ```
@@ -21,7 +21,7 @@ V1 最小 SIMT 核心  ──▶  V2 静态活跃掩码  ──▶  V3 Warp 内�
 
 ### 设计目的
 搭建 GPGPU 最核心的抽象：**SIMT（单指令多线程）**。  
-用标量循环计算 `C[i] = A[i] + B[i]` 时，每轮处理一个元素。本项目的 SIMT 核心每次只取一条加法指令，由多个 lane 同时计算各自的元素。
+用标量循环计算 `C[i] = A[i] + B[i]` 时，每轮处理一个元素。SimtLite 的 SIMT 核心每次只取一条加法指令，由多个 lane 同时计算各自的元素。
 
 ### 核心设计
 - **共享控制流**：整个 warp 只有 1 个 PC、1 份取指与译码逻辑。
@@ -71,7 +71,7 @@ V2 靠外部输入决定哪些 lane 参与整个 kernel。执行 `if (cond[i]) .
 ## 第三代（V3）：Warp 内分支分歧与汇合 —— 动态掩码控制
 
 ### 为什么要更新
-本项目的 warp 共享一个 PC，每次发射时各 lane 接收同一条指令。本版本把 **分歧后的两条路径串行执行**。先用 `if` 掩码执行第一条路径，再切换到 `else` 掩码执行第二条路径。两条路径执行完后恢复原掩码，warp 在同一个 PC 上汇合。
+SimtLite 的 warp 共享一个 PC，每次发射时各 lane 接收同一条指令。本版本把 **分歧后的两条路径串行执行**。先用 `if` 掩码执行第一条路径，再切换到 `else` 掩码执行第二条路径。两条路径执行完后恢复原掩码，warp 在同一个 PC 上汇合。
 
 ### 设计目的
 支持 warp 内一层 `if/else` 分支。V3 保持 PC 顺序递增（不做跳转），把重点放在掩码的拆分、切换与恢复逻辑上。
