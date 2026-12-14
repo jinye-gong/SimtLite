@@ -132,7 +132,7 @@ V3 的 PC 只会 `+1`，`IFNZ` 和 `ELSE` 两侧的代码无论是否为空都�
 ### 为什么需要继续更新（V4 的局限）
 - 只有一层分支：嵌套 `IFNZ` 仍会覆盖 `join_mask` / `else_mask`。
 - PC 仍是 warp 级共享：非空的分歧路径串行执行，没有每 lane PC，也没有重汇聚机制。
-- Testbench 仍内嵌手工编码的指令字，分支偏移要人工计算；仓库新增的 `tools/asm.py` 支持带标签汇编，但还没有接入 `make sim`；`JMP` 也没有条件码。
+- `tools/asm.py` 已接入 `make sim`：testbench 通过 `$readmemh` 加载按当前 `LANES` 生成的 hex（`C_BASE` 由 `-D C_BASE=LANES` 传入）；`JMP` 也没有条件码。
 
 ### V4.1：性能计数器（可观测性）
 

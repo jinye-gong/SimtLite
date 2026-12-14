@@ -17,13 +17,13 @@ make sim LANES=3         # 非 2 的幂 lane 数
 make lint                # Verilator --lint-only，-Wall
 make wave                # 生成 build/lanes-<N>/gpu.fst
 gtkwave build/lanes-4/gpu.fst
-make asm                 # 汇编 programs/*.asm 到 build/asm/
+make asm                 # 按当前 LANES 汇编 programs/*.asm 到 build/asm/
 make test-asm            # 运行汇编器测试
 make clean               # 删除 build/
 ```
 
 - 每个 `LANES` 配置使用独立目录 `build/lanes-<N>/`，切换 lane 数不会互相覆盖。
-- 没有"单测选择器"：所有测试按顺序写在 `sim/tb_gpu_core.sv` 的 `initial` 块里（diverge 系列、JMP、illegal opcode）。要单独跑某一项，需临时注释其他调用或加 plusarg；目前唯一的 plusarg 是 `+trace`，用于生成 FST。
+- 没有"单测选择器"：所有测试按顺序写在 `sim/tb_gpu_core.sv` 的 `initial` 块里（diverge 系列、JMP、illegal opcode）。要单独跑某一项，需临时注释其他调用或加 plusarg；plusarg 有 `+trace`（生成 FST）、`+diverge_hex=<path>` 和 `+jmp_hex=<path>`（加载汇编器生成的 hex，`make sim`/`make wave` 自动生成并传入）。
 - 仿真以 `$fatal` 报错、以打印 `PASS:` 行表示通过；没有独立的退出码检查脚本。修改后至少跑默认 4-lane 以及 `LANES=1`/`LANES=3`。
 - 禁止编造仿真/lint/时序结果，结论必须来自实际运行。
 
@@ -59,19 +59,19 @@ make clean               # 删除 build/
 
 ## Testbench 模型（sim/tb_gpu_core.sv）
 
-- 9 词 ROM 程序：`TID; LD cond; IFNZ; ADD; ELSE; TID; JOIN; ST C; HALT`（分支偏移已内置）。
+- 9 词 ROM 程序来自 `programs/diverge.asm`：`TID; LD cond; IFNZ; ADD; ELSE; TID; JOIN; ST C; HALT`；启动时通过 `$readmemh` 从 `+diverge_hex` 加载。
 - RAM 布局：`cond[0..LANES-1]` 在前，结果区 `C[LANES..2*LANES-1]` 在后；`C` 初始化为 `deadbeef` 毒值。
 - 存储模型带固定延迟：复位后 `delay_cycles=4`，每次握手后重置为 2，用于制造 `valid && !ready` 停顿并验证请求稳定性。
 - 检查项：HALT 时的 PC、`JOIN` 后 `current_mask` 恢复、if/else 路径是否被跳过（观察 PC==3 / PC==5）、读写次数、被屏蔽 lane 的毒值保持、越界地址、非法写区域、`mem_valid` 最终归零。
 - 4 个 diverge 场景仅在 `LANES==4` 时全部运行；其他 lane 数只跑一个通用场景。
 - `MAX_CYCLES = 16*LANES + 40`；若新增测试或改变访存时序导致周期变长，需要同步调整。
-- JMP 测试会重写 ROM 并检查 PC 序列 `0 → 2 → 1 → HALT`；最后用 `ILLEGAL_INSTRUCTION = 32'he000_0000` 验证 fault。
+- JMP 测试用 `$readmemh` 把 `+jmp_hex` 加载到 `rom[0..2]`，检查 PC 序列 `0 → 2 → 1 → HALT`；最后用 `ILLEGAL_INSTRUCTION = 32'he000_0000` 验证 fault。
 - 性能计数器检查：`instr_retired`、lane slot、`mem_reads/writes/stall_cycles` 与按程序路径算出的期望值/软件计数比对；额外等一拍验证 `cycles_stop` 和 `cycles_total = run + memory + stop`。
 
 ## 修改注意事项
 
-- 新增指令需同步四处：`gpu_isa_pkg.sv` 的 `opcode_t`、`gpu_core.sv` 的 `RUN` 译码（以及 `write_en`/`write_data`/`retire`/`data_retire` 组合逻辑）、testbench 的 ROM 与自检、`tools/asm.py` 的助记符解码与 `tools/test_asm.py` 的期望编码。注意 `-Wall` lint 不能有未使用信号。
-- `tools/asm.py` 产出的 `.hex` 还没有接入 testbench；`programs/diverge.asm` 按 `LANES=4` 编写，改 lane 数时要同步 `ST` 的偏移。
+- 新增指令需同步四处：`gpu_isa_pkg.sv` 的 `opcode_t`、`gpu_core.sv` 的 `RUN` 译码（以及 `write_en`/`write_data`/`retire`/`data_retire` 组合逻辑）、testbench/程序（`programs/*.asm`）与自检、`tools/asm.py` 的助记符解码与 `tools/test_asm.py` 的期望编码。注意 `-Wall` lint 不能有未使用信号。
+- `tools/asm.py` 已接入 `make sim`：Makefile 按 `LANES` 生成 `build/lanes-<N>/diverge.hex`（`-D C_BASE=$(LANES)`）和 `jmp.hex`，运行时用 `+diverge_hex/+jmp_hex` 传入；`programs/diverge.asm` 用 `C_BASE` 常量参数化。程序词数变化时同步 `PROGRAM_WORDS`（9）和 JMP 加载范围（`rom[0..2]`）。
 - `instruction` 在 `MEMORY` 状态期间必须保持稳定（PC 不前进，指令组合来自 `imem_addr_o`），逐 lane 扫描依赖这一点。
 - 分支/跳转偏移以指令字为单位，有符号 16 位；`mem_offset` 复用同一字段，不要按字节寻址理解。
 - 保持"被屏蔽 lane 不发请求也不等握手"的约定，这是 V2 起就明确防死锁的设计。

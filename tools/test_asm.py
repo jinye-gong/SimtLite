@@ -4,6 +4,7 @@
 import os
 import sys
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -11,7 +12,7 @@ import asm
 
 
 DIVERGE_SOURCE = """
-; Diverge/join program, same as the testbench ROM.
+; Diverge/join program, same as programs/diverge.asm.
         TID   r0
         LD    r1, [r0 + 0]
         IFNZ  r1, else_path
@@ -21,7 +22,7 @@ else_path:
         TID   r2
 join_point:
         JOIN
-        ST    r2, [r0 + 4]
+        ST    r2, [r0 + C_BASE]
         HALT
 """
 
@@ -51,16 +52,62 @@ JMP_WORDS = [
     0x7000FFFE,  # JMP halt (-2 -> PC 1)
 ]
 
+PROGRAMS_DIR = Path(__file__).resolve().parent.parent / "programs"
+
 
 class AssemblerTest(unittest.TestCase):
-    def assemble(self, source):
-        return asm.assemble(source, "test.asm")
+    def assemble(self, source, defines=None):
+        return asm.assemble(source, "test.asm", defines=defines)
 
     def test_diverge_program_matches_testbench(self):
-        self.assertEqual(self.assemble(DIVERGE_SOURCE).words, DIVERGE_WORDS)
+        result = self.assemble(DIVERGE_SOURCE, defines={"C_BASE": 4})
+        self.assertEqual(result.words, DIVERGE_WORDS)
+
+    def test_diverge_file_matches_testbench(self):
+        source = (PROGRAMS_DIR / "diverge.asm").read_text(encoding="utf-8")
+        result = self.assemble(source, defines={"C_BASE": 4})
+        self.assertEqual(result.words, DIVERGE_WORDS)
+
+    def test_diverge_file_c_base_define(self):
+        source = (PROGRAMS_DIR / "diverge.asm").read_text(encoding="utf-8")
+        result = self.assemble(source, defines={"C_BASE": 3})
+        self.assertEqual(result.words[7],
+                         asm.encode_word(asm.OP_ST, rs1=0, rs2=2, imm=3))
 
     def test_jmp_program_matches_testbench(self):
         self.assertEqual(self.assemble(JMP_SOURCE).words, JMP_WORDS)
+
+    def test_jmp_file_matches_testbench(self):
+        source = (PROGRAMS_DIR / "jmp.asm").read_text(encoding="utf-8")
+        self.assertEqual(self.assemble(source).words, JMP_WORDS)
+
+    def test_define_in_memory_immediate(self):
+        result = self.assemble(
+            "ST r2, [r0 + C_BASE]\n"
+            "LD r1, [r3 - C_BASE]\n",
+            defines={"C_BASE": 4},
+        )
+        self.assertEqual(
+            result.words,
+            [
+                asm.encode_word(asm.OP_ST, rs1=0, rs2=2, imm=4),
+                asm.encode_word(asm.OP_LD, rd=1, rs1=3, imm=-4),
+            ],
+        )
+
+    def test_undefined_constant(self):
+        with self.assertRaises(asm.AsmError) as cm:
+            self.assemble("ST r2, [r0 + C_BASE]\n")
+        self.assertIn("defined constant", str(cm.exception))
+
+    def test_parse_defines(self):
+        self.assertEqual(
+            asm.parse_defines(["C_BASE=4", "OFFSET=-0x10"]),
+            {"C_BASE": 4, "OFFSET": -16},
+        )
+        for bad in ("BAD", "1BAD=4", "X=abc"):
+            with self.assertRaises(ValueError):
+                asm.parse_defines([bad])
 
     def test_memory_operand_forms(self):
         result = self.assemble(

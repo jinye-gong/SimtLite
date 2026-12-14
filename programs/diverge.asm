@@ -1,6 +1,7 @@
-; Diverge/join test, equivalent to the program embedded in tb_gpu_core.sv.
-; Written for LANES=4: cond[0..3] live at addresses 0..3 and results C[0..3]
-; at addresses 4..7, so the store offset is 4.
+; Diverge/join test loaded by tb_gpu_core.sv through $readmemh.
+; cond[0..LANES-1] live at addresses 0..LANES-1 and results C[0..LANES-1]
+; at addresses LANES..2*LANES-1. The result base is passed at assembly time:
+;   tools/asm.py -D C_BASE=LANES ...
 ;
 ; C[lane] = cond[lane] ? 2 * lane : lane, with masked lanes untouched.
 
@@ -13,5 +14,5 @@ else_path:
         TID   r2                ; else path: r2 = lane
 join_point:
         JOIN
-        ST    r2, [r0 + 4]      ; C[lane] = r2
+        ST    r2, [r0 + C_BASE] ; C[lane] = r2
         HALT

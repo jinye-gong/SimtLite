@@ -27,6 +27,8 @@ module tb_gpu_core #(
     logic halted;
     logic fault;
     perf_counters_t perf;
+    string diverge_hex;
+    string jmp_hex;
 
     word_t rom [PROGRAM_WORDS];
     word_t ram [DATA_WORDS];
@@ -243,9 +245,7 @@ module tb_gpu_core #(
     endtask
 
     task automatic run_jmp_test();
-        rom[0] = instruction_t'{OP_JMP,  4'd0, 4'd0, 4'd0, 16'sd1};
-        rom[1] = instruction_t'{OP_HALT, 4'd0, 4'd0, 4'd0, 16'sd0};
-        rom[2] = instruction_t'{OP_JMP,  4'd0, 4'd0, 4'd0, -16'sd2};
+        $readmemh(jmp_hex, rom, 0, 2);
 
         active_mask = '1;
         send_illegal_instruction = 1'b0;
@@ -297,21 +297,18 @@ module tb_gpu_core #(
         send_illegal_instruction = 1'b0;
         active_mask = '1;
 
+        if (!$value$plusargs("diverge_hex=%s", diverge_hex)) begin
+            $fatal(1, "Missing +diverge_hex=<path>");
+        end
+        if (!$value$plusargs("jmp_hex=%s", jmp_hex)) begin
+            $fatal(1, "Missing +jmp_hex=<path>");
+        end
+        $readmemh(diverge_hex, rom);
+
         if ($test$plusargs("trace")) begin
             $dumpfile("gpu.fst");
             $dumpvars(0, tb_gpu_core);
         end
-
-        // if (cond[lane]) r2 = 2 * tid; else r2 = tid; then ST r2.
-        rom[0] = instruction_t'{OP_TID,  4'd0, 4'd0, 4'd0, 16'sd0};
-        rom[1] = instruction_t'{OP_LD,   4'd1, 4'd0, 4'd0, 16'(COND_BASE)};
-        rom[2] = instruction_t'{OP_IFNZ, 4'd0, 4'd1, 4'd0, 16'sd1}; // skip to ELSE (PC=4) if all false
-        rom[3] = instruction_t'{OP_ADD,  4'd2, 4'd0, 4'd0, 16'sd0};
-        rom[4] = instruction_t'{OP_ELSE, 4'd0, 4'd0, 4'd0, 16'sd1}; // skip to JOIN (PC=6) if all true
-        rom[5] = instruction_t'{OP_TID,  4'd2, 4'd0, 4'd0, 16'sd0};
-        rom[6] = instruction_t'{OP_JOIN, 4'd0, 4'd0, 4'd0, 16'sd0};
-        rom[7] = instruction_t'{OP_ST,   4'd0, 4'd0, 4'd2, 16'(C_BASE)};
-        rom[8] = instruction_t'{OP_HALT, 4'd0, 4'd0, 4'd0, 16'sd0};
 
         if (LANES == 4) begin
             run_diverge(15, 10); // mask=1111, cond=1010 -> both paths, [0, 2, 2, 6]

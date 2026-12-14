@@ -7,6 +7,8 @@ Instruction word layout, MSB to LSB:
 `imm` is a signed 16-bit value. For LD/ST it is a word offset added to the
 base register. For IFNZ/ELSE/JMP it is a PC-relative offset in instruction
 words: target = PC + 1 + imm.
+
+Integer constants for LD/ST offsets can be defined with -D NAME=VALUE.
 """
 
 import argparse
@@ -92,6 +94,23 @@ def parse_integer(text):
     return sign * value
 
 
+def parse_defines(values):
+    """Parse NAME=VALUE command-line constants."""
+    defines = {}
+    for value in values:
+        name, separator, number = value.partition("=")
+        name = name.strip()
+        number = number.strip()
+        if not separator or not LABEL_NAME_RE.match(name):
+            raise ValueError(f"invalid define '{value}', expected NAME=VALUE")
+        if not INTEGER_RE.match(number):
+            raise ValueError(
+                f"define '{name}' must be a decimal or 0x hex integer, "
+                f"got '{number}'")
+        defines[name] = parse_integer(number)
+    return defines
+
+
 def _fail(item, filename, message):
     raise AsmError(filename, item.line_no, message)
 
@@ -114,7 +133,7 @@ def _parse_register(text, item, filename):
     return index
 
 
-def _parse_memory(text, item, filename):
+def _parse_memory(text, item, filename, defines):
     match = MEMORY_RE.match(text)
     if not match:
         _fail(item, filename,
@@ -127,11 +146,15 @@ def _parse_memory(text, item, filename):
     sign, immediate_text = match.group(2), match.group(3)
     immediate = 0
     if immediate_text is not None:
-        if not INTEGER_RE.match(immediate_text):
+        immediate_text = immediate_text.strip()
+        if INTEGER_RE.match(immediate_text):
+            immediate = parse_integer(immediate_text)
+        elif immediate_text in defines:
+            immediate = defines[immediate_text]
+        else:
             _fail(item, filename,
-                  "memory immediate must be a decimal or 0x hex integer, "
+                  "memory immediate must be an integer or a defined constant, "
                   f"got '{immediate_text}'")
-        immediate = parse_integer(immediate_text)
         if sign == "-":
             immediate = -immediate
     if not IMM_MIN <= immediate <= IMM_MAX:
@@ -166,7 +189,7 @@ def _resolve_target(text, item, labels, program_words, filename):
     return offset
 
 
-def _encode_line(item, labels, program_words, filename):
+def _encode_line(item, labels, program_words, filename, defines):
     mnemonic = item.mnemonic
     operands = item.operands
 
@@ -186,13 +209,13 @@ def _encode_line(item, labels, program_words, filename):
     if mnemonic == "ld":
         _expect_operands(item, filename, 2)
         rd = _parse_register(operands[0], item, filename)
-        base, immediate = _parse_memory(operands[1], item, filename)
+        base, immediate = _parse_memory(operands[1], item, filename, defines)
         return encode_word(OP_LD, rd=rd, rs1=base, imm=immediate)
 
     if mnemonic == "st":
         _expect_operands(item, filename, 2)
         value = _parse_register(operands[0], item, filename)
-        base, immediate = _parse_memory(operands[1], item, filename)
+        base, immediate = _parse_memory(operands[1], item, filename, defines)
         return encode_word(OP_ST, rs1=base, rs2=value, imm=immediate)
 
     if mnemonic == "ifnz":
@@ -268,8 +291,10 @@ def _parse_source(text, filename):
     return items, labels, address
 
 
-def assemble(text, filename="<input>"):
+def assemble(text, filename="<input>", defines=None):
     """Assemble source text into machine words plus a listing."""
+    if defines is None:
+        defines = {}
     items, labels, program_words = _parse_source(text, filename)
 
     words = []
@@ -278,7 +303,7 @@ def assemble(text, filename="<input>"):
         if not item.mnemonic:
             listing.append(f"{item.address:04x}  --------  {item.source}")
             continue
-        word = _encode_line(item, labels, program_words, filename)
+        word = _encode_line(item, labels, program_words, filename, defines)
         words.append(word)
         listing.append(f"{item.address:04x}  {word:08x}  {item.source}")
 
@@ -293,7 +318,16 @@ def main(argv=None):
                         help="write hex words here (default: stdout)")
     parser.add_argument("-l", "--listing",
                         help="write address/encoding listing here")
+    parser.add_argument("-D", "--define", action="append", default=[],
+                        metavar="NAME=VALUE",
+                        help="define an integer constant for memory offsets")
     args = parser.parse_args(argv)
+
+    try:
+        defines = parse_defines(args.define)
+    except ValueError as exc:
+        print(f"asm: error: {exc}", file=sys.stderr)
+        return 1
 
     try:
         text = Path(args.source).read_text(encoding="utf-8")
@@ -303,7 +337,7 @@ def main(argv=None):
         return 1
 
     try:
-        result = assemble(text, args.source)
+        result = assemble(text, args.source, defines=defines)
     except AsmError as exc:
         print(exc, file=sys.stderr)
         return 1

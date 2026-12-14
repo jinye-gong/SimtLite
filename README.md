@@ -49,8 +49,8 @@ make clean                     # 删除 build/
 `tools/asm.py` 把带标签的汇编程序翻译成 32 位指令字，自动打包字段并计算分支偏移。只需要 Python 3，无第三方依赖。
 
 ```sh
-python3 tools/asm.py programs/diverge.asm -o build/asm/diverge.hex -l build/asm/diverge.lst
-make asm        # 汇编 programs/*.asm 到 build/asm/
+python3 tools/asm.py -D C_BASE=4 programs/diverge.asm -o build/asm/diverge.hex -l build/asm/diverge.lst
+make asm        # 按当前 LANES 汇编 programs/*.asm 到 build/asm/
 make test-asm   # 运行汇编器测试
 ```
 
@@ -60,10 +60,10 @@ make test-asm   # 运行汇编器测试
 
 - 每行一条指令，`;` 之后是注释；标签写成 `name:`，可以独占一行或与指令同行。
 - 寄存器写成 `r0`–`r15`；助记符和寄存器不区分大小写，标签区分大小写。
-- 访存操作数写成 `[rN]`、`[rN + imm]` 或 `[rN - imm]`，`imm` 是十进制或 `0x` 十六进制，范围 -32768..32767。
+- 访存操作数写成 `[rN]`、`[rN + imm]` 或 `[rN - imm]`；`imm` 是十进制、`0x` 十六进制或 `-D NAME=VALUE` 定义的整数常量（如 `-D C_BASE=4` 后写 `[r0 + C_BASE]`），范围 -32768..32767。
 - `IFNZ`、`ELSE`、`JMP` 的操作数写标签名或绝对字地址，汇编器按 `imm = target - (PC + 1)` 计算偏移；不支持 `+1` 这种相对写法。
 
-`programs/diverge.asm` 等价于 testbench 里的分支程序：
+`programs/diverge.asm` 就是 testbench 加载的分支程序（`ST` 的偏移用 `C_BASE` 参数化）：
 
 ```asm
         TID   r0                ; r0 = lane id
@@ -75,18 +75,18 @@ else_path:
         TID   r2                ; r2 = lane
 join_point:
         JOIN
-        ST    r2, [r0 + 4]      ; C[lane] = r2
+        ST    r2, [r0 + C_BASE] ; C[lane] = r2
         HALT
 ```
 
-当前 testbench 仍内嵌手工编码的指令字，汇编器还没有接入 `make sim`。`programs/diverge.asm` 按 `LANES=4` 编写（结果区基址为 4），换 lane 数时需要修改 `ST` 的偏移。
+testbench 不再内嵌指令字：`make sim` 会先按当前 `LANES` 用汇编器生成 `build/lanes-<N>/diverge.hex`（带 `-D C_BASE=LANES`）和 `jmp.hex`，再通过 `+diverge_hex=<path> +jmp_hex=<path>` 传给仿真，testbench 用 `$readmemh` 加载；同目录下的 `.lst` 可用于核对编码。直接运行 `Vtb_gpu_core` 时需要自己带上这两个 plusarg。
 
 ## 目录
 
 | 路径 | 内容 |
 |------|------|
 | `rtl/` | ISA/性能包、lane ALU/寄存器堆、`gpu_core`、`perf_counters` |
-| `sim/` | Verilator testbench（ROM/RAM、自检、计数器校验） |
+| `sim/` | Verilator testbench（ROM/RAM、自检、计数器校验；从 hex 加载程序） |
 | `programs/` | 示例汇编（`diverge.asm`、`jmp.asm`） |
 | `tools/` | 汇编器与测试 |
 | `EVOLUTION.md` | 从 V1 到多 warp 的演进笔记 |
@@ -99,7 +99,7 @@ join_point:
 - [gpu_core.sv](rtl/gpu_core.sv) 组织各 lane，维护共享 PC、活跃掩码和分支状态，实现 JMP 与空路径跳过，并通过共享的数据端口逐个处理各 lane 的访存。
 - [gpu_perf_pkg.sv](rtl/gpu_perf_pkg.sv) 定义性能计数器的打包结构 `perf_counters_t`。
 - [perf_counters.sv](rtl/perf_counters.sv) 实现周期、状态驻留、退休指令、lane slot 和访存计数器，只观测不反馈。
-- [tb_gpu_core.sv](sim/tb_gpu_core.sv) 提供指令 ROM、数据 RAM、带固定延迟的存储模型、结果检查，以及性能计数器交叉校验。
+- [tb_gpu_core.sv](sim/tb_gpu_core.sv) 通过 `$readmemh` 从汇编器生成的 hex 加载指令 ROM，提供数据 RAM、带固定延迟的存储模型、结果检查，以及性能计数器交叉校验。
 
 ## 指令
 
@@ -160,21 +160,23 @@ join_point:
 
 ## 示例程序：条件赋值
 
-测试平台中的分支程序等价于下面的伪代码，条件数组为 `[0, 1, 0, 1]`：
+testbench 加载的 `programs/diverge.asm` 实现条件赋值，条件数组为 `[0, 1, 0, 1]`：
 
 ```asm
 TID   r0                 ; r0 = lane id
 LD    r1, [r0 + 0]       ; r1 = cond[lane]
-IFNZ  r1, +1             ; if 路径为空时跳过下一条，落到 ELSE
+IFNZ  r1, else_path      ; if 路径为空时汇编器把 imm 指向 ELSE
 ADD   r2, r0, r0         ; if:   r2 = 2 * lane
-ELSE  +1                 ; else 路径为空时跳过下一条，落到 JOIN
+else_path:
+ELSE  join_point         ; else 路径为空时汇编器把 imm 指向 JOIN
 TID   r2                 ; else: r2 = lane
+join_point:
 JOIN
-ST    r2, [r0 + 4]       ; C[lane] = r2
+ST    r2, [r0 + C_BASE]  ; C[lane] = r2，C_BASE 由 -D 传入
 HALT
 ```
 
-这里的 `+1` 是以 `PC + 1` 为基准的字偏移，正好跳过紧随其后的一条指令。
+汇编器按 `imm = target - (PC + 1)` 把标签换算成偏移：`IFNZ` 在 PC=2、目标 `ELSE` 在 PC=4 时编码出 `imm=1`，正好跳过紧随其后的一条指令。
 
 ## 继续扩展
 
