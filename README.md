@@ -12,6 +12,7 @@ From-scratch minimal SIMT core in SystemVerilog (Verilator).
 - 每 lane 私有 16×32-bit 寄存器堆 + 整数 ALU
 - 静态活跃掩码；一层 `IFNZ` / `ELSE` / `JOIN`（含空路径跳过）与 `JMP`
 - 共享数据端口上的串行访存握手（`valid`/`ready`）
+- 最小只读性能计数器（周期/状态驻留、退休指令、lane slot、访存握手与等待）
 - 自带汇编器 `tools/asm.py`（标签、相对分支偏移）
 
 ## 运行仿真
@@ -38,6 +39,8 @@ make clean                     # 删除 build/
 - `mask=1111, cond=0000`：if 路径为空，`IFNZ` 直接跳到 ELSE，`C = [0, 1, 2, 3]`
 - `JMP`：PC 依次为 `0 → 2 → 1`，最后停机
 - 最后打印 `PASS: illegal opcode`
+
+分支和 JMP 用例还会打印一行 `PERF:`，给出总周期、三个状态的驻留周期、退休指令数、lane slot 和访存计数。
 
 波形中可以观察 `tb_gpu_core` 的 `pc`、`mem_valid`、`mem_ready`、`mem_addr`、`mem_write` 和 `halted`，并展开 `dut` 查看 `current_mask`。在第一组用例中，分支执行时它会依次变为 `1111 → 1010 → 0101 → 1111`；空路径用例会跳过一整段 if 或 else 代码。
 
@@ -82,8 +85,8 @@ join_point:
 
 | 路径 | 内容 |
 |------|------|
-| `rtl/` | ISA 包、lane ALU/寄存器堆、`gpu_core` |
-| `sim/` | Verilator testbench（ROM/RAM、自检） |
+| `rtl/` | ISA/性能包、lane ALU/寄存器堆、`gpu_core`、`perf_counters` |
+| `sim/` | Verilator testbench（ROM/RAM、自检、计数器校验） |
 | `programs/` | 示例汇编（`diverge.asm`、`jmp.asm`） |
 | `tools/` | 汇编器与测试 |
 | `EVOLUTION.md` | 从 V1 到多 warp 的演进笔记 |
@@ -94,7 +97,9 @@ join_point:
 - [lane_alu.sv](rtl/lane_alu.sv) 实现单个 lane 的 32 位整数加法。
 - [lane_regfile.sv](rtl/lane_regfile.sv) 实现单个 lane 的寄存器堆，两个组合读端口和一个时钟上升沿写端口。
 - [gpu_core.sv](rtl/gpu_core.sv) 组织各 lane，维护共享 PC、活跃掩码和分支状态，实现 JMP 与空路径跳过，并通过共享的数据端口逐个处理各 lane 的访存。
-- [tb_gpu_core.sv](sim/tb_gpu_core.sv) 提供指令 ROM、数据 RAM、带固定延迟的存储模型，以及结果检查。
+- [gpu_perf_pkg.sv](rtl/gpu_perf_pkg.sv) 定义性能计数器的打包结构 `perf_counters_t`。
+- [perf_counters.sv](rtl/perf_counters.sv) 实现周期、状态驻留、退休指令、lane slot 和访存计数器，只观测不反馈。
+- [tb_gpu_core.sv](sim/tb_gpu_core.sv) 提供指令 ROM、数据 RAM、带固定延迟的存储模型、结果检查，以及性能计数器交叉校验。
 
 ## 指令
 
@@ -136,6 +141,22 @@ join_point:
 数据端口是共享的，一条 `LD` 或 `ST` 按 lane 编号顺序发送请求，每个活跃 lane 完成一次 `valid && ready` 握手后才轮到下一个。被屏蔽的 lane 会被跳过，但仍然占用一个扫描周期。所有 lane 扫描完成后 PC 才前进。
 
 指令和数据端口都按 32 位字寻址。指令端口是组合读取。数据请求在 `dmem_valid_o` 和 `dmem_ready_i` 同时为高的上升沿完成。在 `dmem_valid_o` 为高但 `dmem_ready_i` 为低的期间，核心保持地址、读写类型和写数据不变；接入有延迟的内存时，要等读数据有效再拉高 `ready`。
+
+## 性能计数器
+
+`gpu_core` 增加了一组只读性能计数器，由 [perf_counters.sv](rtl/perf_counters.sv) 维护，通过 `perf_o`（类型 `gpu_perf_pkg::perf_counters_t`）输出给 testbench。计数器是纯观测 sink：只采样已有的状态、掩码、退休和握手信号，不参与 PC、状态机、掩码或写回逻辑，因此不会改变执行时序。
+
+| 字段 | 含义 |
+|------|------|
+| `cycles_total` | 复位释放后的总时钟周期数 |
+| `cycles_run/memory/stop` | 三个状态各自驻留的周期数，满足 `cycles_total = run + memory + stop` |
+| `instr_retired` | 完成执行的指令数；`LD/ST` 在最后一个 lane 扫描结束时退休，`HALT` 退休，非法 opcode 不退休 |
+| `lane_slots_active` | 数据指令（`TID/ADD/LD/ST`）按 `current_mask` 累加的活跃 lane 数 |
+| `lane_slots_masked` | 同一批数据指令中 `LANES - popcount(current_mask)` 的累加，衡量 SIMD 宽度浪费 |
+| `mem_reads/writes` | `valid && ready` 的读/写握手次数 |
+| `mem_stall_cycles` | `MEMORY` 状态中 `valid && !ready` 的等待周期 |
+
+计数器为 32 位、复位清零、溢出回绕；目前只通过 testbench 观察，没有 MMIO/CSR 读口。testbench 会把这些值与自己的软件统计（`reads/writes/stalls`）以及按程序路径算出的指令数、lane slot 数比对。
 
 ## 示例程序：条件赋值
 

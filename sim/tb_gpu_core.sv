@@ -2,6 +2,7 @@ module tb_gpu_core #(
     parameter int unsigned LANES = 4
 );
     import gpu_isa_pkg::*;
+    import gpu_perf_pkg::*;
 
     localparam int COND_BASE = 0;
     localparam int C_BASE = LANES;
@@ -25,6 +26,7 @@ module tb_gpu_core #(
     word_t mem_rdata;
     logic halted;
     logic fault;
+    perf_counters_t perf;
 
     word_t rom [PROGRAM_WORDS];
     word_t ram [DATA_WORDS];
@@ -49,7 +51,8 @@ module tb_gpu_core #(
         .dmem_wdata_o(mem_wdata),
         .dmem_rdata_i(mem_rdata),
         .halted_o(halted),
-        .fault_o(fault)
+        .fault_o(fault),
+        .perf_o(perf)
     );
 
     initial begin
@@ -117,6 +120,11 @@ module tb_gpu_core #(
         int unsigned active_lanes;
         int unsigned expect_reads;
         int unsigned expect_writes;
+        int unsigned expect_instr;
+        int unsigned expect_active_slots;
+        int unsigned expect_masked_slots;
+        int unsigned pop_if;
+        int unsigned pop_else;
         logic expect_if;
         logic expect_else;
         logic saw_if_pc;
@@ -134,6 +142,17 @@ module tb_gpu_core #(
         expect_writes = active_lanes;
         expect_if = ((mask & cond) != '0);
         expect_else = ((mask & ~cond) != '0);
+        pop_if = $countones(mask & cond);
+        pop_else = $countones(mask & ~cond);
+        // Executed words: TID, LD, IFNZ, ELSE, JOIN, ST, HALT, plus ADD and
+        // the else-path TID when those paths are non-empty.
+        expect_instr = 7 + (expect_if ? 1 : 0) + (expect_else ? 1 : 0);
+        expect_active_slots = 3 * active_lanes
+                              + (expect_if ? pop_if : 0)
+                              + (expect_else ? pop_else : 0);
+        expect_masked_slots = 3 * (LANES - active_lanes)
+                              + (expect_if ? (LANES - pop_if) : 0)
+                              + (expect_else ? (LANES - pop_else) : 0);
         saw_if_pc = 1'b0;
         saw_else_pc = 1'b0;
 
@@ -181,6 +200,44 @@ module tb_gpu_core #(
                 $display("C[%0d] = %08x (masked)", lane, ram[C_BASE + lane]);
             end
         end
+        if (perf.instr_retired !== 32'(expect_instr)) begin
+            $fatal(1, "mask=%0b cond=%0b: instr_retired=%0d, expected %0d",
+                   mask, cond, perf.instr_retired, expect_instr);
+        end
+        if (perf.lane_slots_active !== 32'(expect_active_slots) ||
+            perf.lane_slots_masked !== 32'(expect_masked_slots)) begin
+            $fatal(1, "mask=%0b cond=%0b: lane slots active=%0d/%0d masked=%0d/%0d",
+                   mask, cond, perf.lane_slots_active, expect_active_slots,
+                   perf.lane_slots_masked, expect_masked_slots);
+        end
+        if (perf.mem_reads !== 32'(reads) ||
+            perf.mem_writes !== 32'(writes) ||
+            perf.mem_stall_cycles !== 32'(stalls)) begin
+            $fatal(1, "mask=%0b cond=%0b: mem counters %0dR/%0dW/%0dS, expected %0d/%0d/%0d",
+                   mask, cond, perf.mem_reads, perf.mem_writes, perf.mem_stall_cycles,
+                   reads, writes, stalls);
+        end
+        if (perf.cycles_run == 32'd0 || perf.cycles_memory == 32'd0 ||
+            perf.cycles_total !== perf.cycles_run + perf.cycles_memory + perf.cycles_stop) begin
+            $fatal(1, "mask=%0b cond=%0b: bad cycle counters total=%0d run=%0d memory=%0d stop=%0d",
+                   mask, cond, perf.cycles_total, perf.cycles_run,
+                   perf.cycles_memory, perf.cycles_stop);
+        end
+
+        // One extra cycle in STOP validates that state residency keeps counting.
+        @(negedge clk);
+        if (perf.cycles_stop !== 32'd1 ||
+            perf.cycles_total !== perf.cycles_run + perf.cycles_memory + perf.cycles_stop) begin
+            $fatal(1, "mask=%0b cond=%0b: STOP counter mismatch total=%0d run=%0d memory=%0d stop=%0d",
+                   mask, cond, perf.cycles_total, perf.cycles_run,
+                   perf.cycles_memory, perf.cycles_stop);
+        end
+
+        $display("PERF: mask=%0b cycles=%0d (run=%0d memory=%0d stop=%0d) instr=%0d slots=%0d active/%0d masked mem=%0dR/%0dW/%0d stall",
+                 mask, perf.cycles_total, perf.cycles_run, perf.cycles_memory,
+                 perf.cycles_stop, perf.instr_retired, perf.lane_slots_active,
+                 perf.lane_slots_masked, perf.mem_reads, perf.mem_writes,
+                 perf.mem_stall_cycles);
         $display("PASS: diverge mask=%0b cond=%0b (if=%b else=%b, %0d active, %0d reads, %0d writes, %0d stall cycles)",
                  mask, cond, saw_if_pc, saw_else_pc, active_lanes, reads, writes, stalls);
     endtask
@@ -214,6 +271,24 @@ module tb_gpu_core #(
             $fatal(1, "JMP test: expected HALT at PC=1, got PC=%0d halted=%b fault=%b valid=%b",
                    pc, halted, fault, mem_valid);
         end
+        if (perf.instr_retired !== 32'd3 || perf.lane_slots_active !== 32'd0 ||
+            perf.lane_slots_masked !== 32'd0 || perf.cycles_run !== 32'd3 ||
+            perf.cycles_memory !== 32'd0 || perf.mem_reads !== 32'd0 ||
+            perf.mem_writes !== 32'd0 || perf.mem_stall_cycles !== 32'd0) begin
+            $fatal(1, "JMP test: unexpected performance counters instr=%0d slots=%0d/%0d cycles=%0d/%0d mem=%0d/%0d/%0d",
+                   perf.instr_retired, perf.lane_slots_active, perf.lane_slots_masked,
+                   perf.cycles_run, perf.cycles_memory, perf.mem_reads,
+                   perf.mem_writes, perf.mem_stall_cycles);
+        end
+        @(negedge clk);
+        if (perf.cycles_stop !== 32'd1 ||
+            perf.cycles_total !== perf.cycles_run + perf.cycles_memory + perf.cycles_stop) begin
+            $fatal(1, "JMP test: bad STOP counter total=%0d run=%0d memory=%0d stop=%0d",
+                   perf.cycles_total, perf.cycles_run, perf.cycles_memory, perf.cycles_stop);
+        end
+        $display("PERF: jmp instr=%0d cycles=%0d (run=%0d stop=%0d)",
+                 perf.instr_retired, perf.cycles_total, perf.cycles_run,
+                 perf.cycles_stop);
         $display("PASS: jmp (PC 0 -> 2 -> 1 -> HALT)");
     endtask
 
@@ -257,6 +332,18 @@ module tb_gpu_core #(
         repeat (2) @(negedge clk);
         if (!fault || halted || pc != 0 || mem_valid) begin
             $fatal(1, "Expected illegal opcode to stop at PC=0 and raise fault");
+        end
+        if (perf.instr_retired !== 32'd0 || perf.lane_slots_active !== 32'd0 ||
+            perf.lane_slots_masked !== 32'd0 || perf.cycles_memory !== 32'd0 ||
+            perf.mem_reads !== 32'd0 || perf.mem_writes !== 32'd0 ||
+            perf.mem_stall_cycles !== 32'd0) begin
+            $fatal(1, "Illegal opcode: unexpected performance counters instr=%0d slots=%0d/%0d mem=%0d/%0d/%0d",
+                   perf.instr_retired, perf.lane_slots_active, perf.lane_slots_masked,
+                   perf.mem_reads, perf.mem_writes, perf.mem_stall_cycles);
+        end
+        if (perf.cycles_total !== perf.cycles_run + perf.cycles_memory + perf.cycles_stop) begin
+            $fatal(1, "Illegal opcode: bad cycle counters total=%0d run=%0d memory=%0d stop=%0d",
+                   perf.cycles_total, perf.cycles_run, perf.cycles_memory, perf.cycles_stop);
         end
         $display("PASS: illegal opcode");
         $finish;

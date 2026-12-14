@@ -3,7 +3,7 @@ PYTHON ?= python3
 LANES ?= 4
 
 TOP := tb_gpu_core
-RTL := rtl/gpu_isa_pkg.sv rtl/lane_alu.sv rtl/lane_regfile.sv rtl/gpu_core.sv
+RTL := rtl/gpu_isa_pkg.sv rtl/gpu_perf_pkg.sv rtl/lane_alu.sv rtl/lane_regfile.sv rtl/perf_counters.sv rtl/gpu_core.sv
 SOURCES := $(RTL) sim/$(TOP).sv
 BUILD := build/lanes-$(LANES)
 SIM := $(BUILD)/V$(TOP)

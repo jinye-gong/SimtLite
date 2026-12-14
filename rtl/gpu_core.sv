@@ -16,7 +16,8 @@ module gpu_core #(
     input  gpu_isa_pkg::word_t dmem_rdata_i,
 
     output logic               halted_o,
-    output logic               fault_o
+    output logic               fault_o,
+    output gpu_perf_pkg::perf_counters_t perf_o
 );
     import gpu_isa_pkg::*;
 
@@ -38,6 +39,8 @@ module gpu_core #(
     word_t write_data [LANES];
     word_t mem_offset;
     logic lane_active;
+    logic retire;
+    logic data_retire;
 
     assign instruction = instruction_t'(imem_rdata_i);
     assign mem_offset = word_t'(instruction.imm);
@@ -89,6 +92,45 @@ module gpu_core #(
             write_data[memory_lane] = dmem_rdata_i;
         end
     end
+
+    // Retirement accounting: TID/ADD and the branch control instructions retire
+    // in the RUN cycle; LD/ST retire when the last lane finishes scanning.
+    // An illegal opcode faults without retiring.
+    always_comb begin
+        retire = 1'b0;
+        data_retire = 1'b0;
+        if (state == RUN) begin
+            case (instruction.op)
+                OP_TID, OP_ADD, OP_IFNZ, OP_ELSE, OP_JOIN, OP_JMP, OP_HALT: begin
+                    retire = 1'b1;
+                    data_retire = (instruction.op == OP_TID) ||
+                                  (instruction.op == OP_ADD);
+                end
+                default: begin
+                    retire = 1'b0;
+                end
+            endcase
+        end else if (state == MEMORY) begin
+            retire = (memory_lane == LAST_LANE) &&
+                     (!lane_active || (dmem_valid_o && dmem_ready_i));
+            data_retire = retire;
+        end
+    end
+
+    perf_counters #(.LANES(LANES)) u_perf_counters (
+        .clk_i,
+        .rst_i,
+        .run_i(state == RUN),
+        .memory_i(state == MEMORY),
+        .stop_i(state == STOP),
+        .mask_i(current_mask),
+        .retire_i(retire),
+        .data_retire_i(data_retire),
+        .mem_valid_i(dmem_valid_o),
+        .mem_ready_i(dmem_ready_i),
+        .mem_write_i(dmem_write_o),
+        .perf_o(perf_o)
+    );
 
     always_ff @(posedge clk_i) begin
         if (rst_i) begin

@@ -51,6 +51,12 @@ make clean               # 删除 build/
 - 所有 lane 扫描完（`memory_lane == LAST_LANE` 且最后一拍完成或被跳过）PC 才 +1。`memory_lane` 位宽用 `$clog2(LANES)`，因此 `LANES=1/3` 也可正常工作。
 - 复位为同步高有效；`halted_o = (state == STOP) && !fault_o`；非法 opcode 进入 STOP 并置 `fault_o`。
 
+### 性能计数器
+- `rtl/gpu_perf_pkg.sv` 定义 `perf_counters_t`；`rtl/perf_counters.sv` 实现只读计数器；`gpu_core` 通过 `perf_o` 输出到 testbench。
+- 计数器只采样 state、`current_mask`、`retire`/`data_retire` 和 `dmem` 握手，是纯观测 sink，不参与任何控制或写回路径。
+- `retire`/`data_retire` 在 `gpu_core` 内组合产生：RUN 周期的 `TID`/`ADD`/分支控制指令和 `HALT` 退休；`LD/ST` 在 MEMORY 最后一个 lane 完成或跳过时退休；非法 opcode 不退休；lane slot 只统计 `TID/ADD/LD/ST`。
+- 计数器 32-bit、复位清零、溢出回绕；暂无 MMIO/CSR。testbench 在 HALT 时与软件 `reads/writes/stalls` 及按程序路径算出的期望值交叉检查。
+
 ## Testbench 模型（sim/tb_gpu_core.sv）
 
 - 9 词 ROM 程序：`TID; LD cond; IFNZ; ADD; ELSE; TID; JOIN; ST C; HALT`（分支偏移已内置）。
@@ -60,10 +66,11 @@ make clean               # 删除 build/
 - 4 个 diverge 场景仅在 `LANES==4` 时全部运行；其他 lane 数只跑一个通用场景。
 - `MAX_CYCLES = 16*LANES + 40`；若新增测试或改变访存时序导致周期变长，需要同步调整。
 - JMP 测试会重写 ROM 并检查 PC 序列 `0 → 2 → 1 → HALT`；最后用 `ILLEGAL_INSTRUCTION = 32'he000_0000` 验证 fault。
+- 性能计数器检查：`instr_retired`、lane slot、`mem_reads/writes/stall_cycles` 与按程序路径算出的期望值/软件计数比对；额外等一拍验证 `cycles_stop` 和 `cycles_total = run + memory + stop`。
 
 ## 修改注意事项
 
-- 新增指令需同步四处：`gpu_isa_pkg.sv` 的 `opcode_t`、`gpu_core.sv` 的 `RUN` 译码（以及 `write_en`/`write_data` 组合逻辑）、testbench 的 ROM 与自检、`tools/asm.py` 的助记符解码与 `tools/test_asm.py` 的期望编码。注意 `-Wall` lint 不能有未使用信号。
+- 新增指令需同步四处：`gpu_isa_pkg.sv` 的 `opcode_t`、`gpu_core.sv` 的 `RUN` 译码（以及 `write_en`/`write_data`/`retire`/`data_retire` 组合逻辑）、testbench 的 ROM 与自检、`tools/asm.py` 的助记符解码与 `tools/test_asm.py` 的期望编码。注意 `-Wall` lint 不能有未使用信号。
 - `tools/asm.py` 产出的 `.hex` 还没有接入 testbench；`programs/diverge.asm` 按 `LANES=4` 编写，改 lane 数时要同步 `ST` 的偏移。
 - `instruction` 在 `MEMORY` 状态期间必须保持稳定（PC 不前进，指令组合来自 `imem_addr_o`），逐 lane 扫描依赖这一点。
 - 分支/跳转偏移以指令字为单位，有符号 16 位；`mem_offset` 复用同一字段，不要按字节寻址理解。
